@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>疾速幻境｜Speed Mirage — H5 Demo</title>
+  <style>
+    html, body { height: 100%; margin: 0; background:#0b0f1a; }
+    body { display:flex; align-items:center; justify-content:center; }
+    #wrap { position:relative; width: min(100vw, 720px); height: min(100vh, 1280px); box-shadow:0 10px 30px rgba(0,0,0,.4); border-radius:16px; overflow:hidden; background:#101521; }
+    canvas { width:100%; height:100%; display:block; background:#1a1f2e; }
+    .hud { position:absolute; inset:0; pointer-events:none; font-family: ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif; }
+    .topbar { position:absolute; left:12px; right:12px; top:10px; display:flex; justify-content:space-between; color:#e6edf7; font-weight:700; text-shadow:0 2px 6px rgba(0,0,0,.6); }
+    .badge { background:rgba(0,0,0,.35); padding:8px 12px; border-radius:12px; backdrop-filter: blur(4px); }
+    .centerBanner { position:absolute; left:50%; top:56px; transform:translateX(-50%); color:#fff; font-weight:800; letter-spacing:.1em; text-shadow:0 2px 10px rgba(0,0,0,.6); }
+    .centerBanner .title { font-size:18px; opacity:.9 }
+    .centerBanner .sub { font-size:12px; opacity:.75 }
+    /* Touch Controls */
+    .controls { position:absolute; left:0; right:0; bottom:12px; display:flex; justify-content:space-between; gap:12px; padding:0 12px; pointer-events:auto; }
+    .btn { flex:1; height:64px; border-radius:14px; border:1px solid rgba(255,255,255,.12); background:linear-gradient(180deg, rgba(255,255,255,.08), rgba(0,0,0,.35)); color:#e6edf7; font-weight:800; letter-spacing:.05em; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08), 0 6px 16px rgba(0,0,0,.35); user-select:none; touch-action:manipulation; }
+    .btn:active { transform:translateY(1px); }
+    .col { display:flex; gap:12px; }
+    .hint { position:absolute; bottom:92px; left:0; right:0; text-align:center; color:#9fb0cc; font-size:12px; opacity:.85; }
+    .pause { position:absolute; right:12px; bottom:92px; pointer-events:auto; }
+    .small { width:56px; height:56px; border-radius:50%; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="720" height="1280"></canvas>
+    <div class="hud">
+      <div class="topbar">
+        <div class="badge" id="speed">SPEED 0</div>
+        <div class="centerBanner">
+          <div class="title">疾速幻境 · SPEED MIRAGE</div>
+          <div class="sub" id="stage">STAGE 1 — 乡村赛道</div>
+        </div>
+        <div class="badge" id="stats">COIN 0 • N2 100%</div>
+      </div>
+      <div class="hint">键位：← → 转向 · ↑/W 氮气 · 空格 刹车 · P 暂停</div>
+      <div class="controls">
+        <div class="col">
+          <button class="btn" id="left">◀︎ Left</button>
+          <button class="btn" id="right">Right ▶︎</button>
+        </div>
+        <div class="col">
+          <button class="btn" id="brake">Brake</button>
+          <button class="btn" id="nitro">Nitro</button>
+        </div>
+      </div>
+      <div class="pause">
+        <button class="btn small" id="pauseBtn">⏸</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  (()=>{
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const DPR = Math.min(2, window.devicePixelRatio || 1);
+
+    function resize(){
+      const w = 720, h = 1280; // logic size
+      canvas.width = w * DPR; canvas.height = h * DPR;
+      ctx.setTransform(DPR,0,0,DPR,0,0);
+    }
+    resize();
+    addEventListener('resize', resize);
+
+    // ------- GAME STATE -------
+    const state = {
+      running: true,
+      t: 0,
+      speed: 0, // 0..max
+      maxSpeed: 22, // 降低最高速度，改善操控感
+      accel: 0.22,
+      brakeDecel: 0.5,
+      drag: 0.03,
+      nitro: 100,
+      hitTimer: 0, // 碰撞后的短暂无敌时间，避免卡住
+      coins: 0,
+      distance: 0,
+      laneX: 360,
+      laneWidthBottom: 520, // perspective: bottom width
+      laneWidthTop: 220,    // perspective: top width
+      car:{x:360, y:980, w:68, h:120, vx:0},
+      inputs:{left:false,right:false,brake:false,nitro:false},
+      obstacles:[],
+      pickups:[],
+      bgScroll:0,
+      rng: mulberry32(123456),
+      stage: 1
+    };
+
+    // Simple RNG
+    function mulberry32(a){return function(){var t=a+=0x6D2B79F5;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return ((t^t>>>14)>>>0)/4294967296}}
+
+    // ------- INPUTS -------
+    const key = {};
+    onkeydown = e=>{ key[e.code]=true; if(e.code==='Space') e.preventDefault(); };
+    onkeyup   = e=>{ key[e.code]=false; };
+
+    function bindBtn(id, on, off){
+      const el = document.getElementById(id);
+      let pressing=false;
+      const start=()=>{ pressing=true; on(); };
+      const end=()=>{ pressing=false; off && off(); };
+      el.addEventListener('pointerdown', e=>{e.preventDefault(); start();});
+      addEventListener('pointerup', end);
+      addEventListener('pointercancel', end);
+      addEventListener('pointerleave', end);
+    }
+
+    bindBtn('left', ()=>state.inputs.left=true, ()=>state.inputs.left=false);
+    bindBtn('right',()=>state.inputs.right=true,()=>state.inputs.right=false);
+    bindBtn('brake',()=>state.inputs.brake=true,()=>state.inputs.brake=false);
+    bindBtn('nitro',()=>state.inputs.nitro=true,()=>state.inputs.nitro=false);
+
+    document.getElementById('pauseBtn').onclick=()=>{state.running=!state.running;};
+
+    // ------- TRACK SEGMENTS (modular) -------
+    const SEG = {
+      STRAIGHT:0, LEFT:1, RIGHT:2, DOWN:3, UP:4
+    };
+
+    const segments = [];
+    // Build a stage layout as an array of pieces; each piece defines curvature and length
+    function buildStage1(){
+      segments.length=0;
+      pushSeg(SEG.STRAIGHT, 600);
+      pushSeg(SEG.LEFT, 900);
+      pushSeg(SEG.STRAIGHT, 500);
+      pushSeg(SEG.DOWN, 500);
+      pushSeg(SEG.RIGHT, 900);
+      pushSeg(SEG.STRAIGHT, 700);
+      pushSeg(SEG.UP, 400);
+      pushSeg(SEG.STRAIGHT, 900); // sprint
+    }
+    function pushSeg(type, len){ segments.push({type, len}); }
+    buildStage1();
+
+    let segOffset = 0; // progress within current segment
+    let segIndex = 0;
+
+    // ------- SPAWNERS -------
+    function spawnTraffic(){
+      // spawn ahead within visible range
+      for(let i=0;i<3;i++){
+        const lane = Math.floor(state.rng()*3)-1; // -1,0,1 lanes
+        const y = - (300 + state.rng()*800);
+        const laneCenter = laneToX(lane, 0.75); // spawn around 75% height (top)
+        state.obstacles.push({x: laneCenter, y, w:64, h:110, speed: 0.45 + state.rng()*0.5});
+      }
+    }
+    function spawnPickups(){
+      const y = - (200 + state.rng()*1000);
+      const lane = Math.floor(state.rng()*3)-1;
+      state.pickups.push({x: laneToX(lane, 0.6), y, r:18, type: state.rng()>0.5? 'coin':'nitro'});
+    }
+
+    // ------- HELPERS -------
+    function laneToX(lane, k=1){
+      // lane: -1,0,1 ; k=relative vertical factor (0 top - 1 bottom)
+      const center = state.laneX;
+      const half = lerp(state.laneWidthTop, state.laneWidthBottom, k)/2;
+      return center + lane * (half*0.6);
+    }
+    function lerp(a,b,t){ return a+(b-a)*t; }
+
+    // ------- RENDER -------
+    function draw(){
+      const W = canvas.width / DPR, H = canvas.height / DPR;
+      ctx.clearRect(0,0,W,H);
+
+      // Background gradient sky
+      const g = ctx.createLinearGradient(0,0,0,H);
+      g.addColorStop(0, '#0f1a2a');
+      g.addColorStop(0.6, '#15223a');
+      g.addColorStop(1, '#0e1422');
+      ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+      // Parallax mountains / city silhouettes
+      state.bgScroll += state.speed * 0.28;
+      drawParallaxLayer(H*0.25, 0.18, '#0b1830');
+      drawParallaxLayer(H*0.38, 0.35, '#0d1e3d');
+
+      // Track (perspective trapezoid) with stripes and edges
+      drawTrack(W,H);
+
+      // Pickups
+      for(const p of state.pickups){
+        const k = clamp((p.y - 200) / (H-200), 0, 1);
+        const s = 0.5 + k*0.6;
+        const yOnScreen = p.y;
+        const xOnScreen = toScreenX(p.x, k);
+        ctx.globalAlpha = 0.95;
+        ctx.beginPath();
+        ctx.arc(xOnScreen, yOnScreen, p.r*s, 0, Math.PI*2);
+        ctx.fillStyle = p.type==='coin' ? '#f5c84c' : '#66e0ff';
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      // Obstacles (AI cars)
+      for(const o of state.obstacles){
+        const k = clamp((o.y - 200) / (H-200), 0, 1);
+        const s = 0.52 + k*0.6;
+        const xOnScreen = toScreenX(o.x, k);
+        // shadow
+        ctx.fillStyle = 'rgba(0,0,0,.45)';
+        ctx.beginPath(); ctx.ellipse(xOnScreen+6, o.y+18, (o.w*s)*0.45, (o.h*s)*0.18, 0, 0, Math.PI*2); ctx.fill();
+        // body
+        ctx.fillStyle = '#b44444';
+        roundRect(ctx, xOnScreen - (o.w*s)/2, o.y - (o.h*s)/2, o.w*s, o.h*s, 10);
+        ctx.fill();
+        // windshield
+        ctx.fillStyle = '#23344f';
+        roundRect(ctx, xOnScreen - (o.w*s)*0.35, o.y - (o.h*s)*0.12, (o.w*s)*0.7, (o.h*s)*0.28, 6);
+        ctx.fill();
+      }
+
+      // Player car shadow
+      const k = clamp((state.car.y - 200) / (H-200), 0, 1);
+      const s = 0.6 + k*0.7; // perspective scale
+      const xOnScreen = toScreenX(state.car.x, k);
+      const shadowOffset = (state.car.vx/6);
+      ctx.fillStyle = 'rgba(0,0,0,.5)';
+      ctx.beginPath(); ctx.ellipse(xOnScreen + shadowOffset, state.car.y + 20, (state.car.w*s)*0.48, (state.car.h*s)*0.20, 0, 0, Math.PI*2); ctx.fill();
+
+      // Player car body
+      ctx.fillStyle = '#f4511e';
+      roundRect(ctx, xOnScreen - (state.car.w*s)/2, state.car.y - (state.car.h*s)/2, state.car.w*s, state.car.h*s, 12);
+      ctx.fill();
+      // canopy
+      ctx.fillStyle = '#1f2e4a';
+      roundRect(ctx, xOnScreen - (state.car.w*s)*0.32, state.car.y - (state.car.h*s)*0.10, (state.car.w*s)*0.64, (state.car.h*s)*0.26, 8);
+      ctx.fill();
+      // nitro trail
+      if(state.inputs.nitro && state.nitro>0 && state.speed>4){
+        ctx.fillStyle = 'rgba(140,220,255,.7)';
+        ctx.beginPath(); ctx.ellipse(xOnScreen, state.car.y + (state.car.h*s)/2 + 10, (state.car.w*s)*0.2, 14, 0, 0, Math.PI*2); ctx.fill();
+      }
+
+      // HUD updates
+      document.getElementById('speed').textContent = `SPEED ${Math.round(state.speed*2)}`;
+      document.getElementById('stats').textContent = `COIN ${state.coins} • N2 ${Math.max(0,Math.round(state.nitro))}%`;
+    }
+
+    function clamp(v,min=0,max=1){ return v<min?min:v>max?max:v; }
+
+    function toScreenX(x, k){
+      // map world x to trapezoid screen x at depth k (0 top, 1 bottom)
+      const W = canvas.width / DPR, H = canvas.height / DPR;
+      const width = lerp(state.laneWidthTop, state.laneWidthBottom, k);
+      const left = state.laneX - width/2;
+      const right= state.laneX + width/2;
+      // lanes mapped around center already; clamp into track
+      return clamp(x, left+24, right-24);
+    }
+
+    function drawParallaxLayer(y, speedMul, color){
+      const W = canvas.width / DPR, H = canvas.height / DPR;
+      const step = 220; // peak step
+      const baseY = y + (state.bgScroll*speedMul % step);
+      ctx.fillStyle = color;
+      for(let i=-2;i<8;i++){
+        const top = baseY + i*step;
+        ctx.beginPath();
+        ctx.moveTo(0, top+60);
+        ctx.lineTo(W*0.25, top+10);
+        ctx.lineTo(W*0.55, top+70);
+        ctx.lineTo(W*0.9, top+5);
+        ctx.lineTo(W, top+80);
+        ctx.lineTo(W, H);
+        ctx.lineTo(0, H);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    function drawTrack(W,H){
+      // perspective trapezoid body
+      const topY = 180;
+      const bottomY = H;
+      const topWidth = state.laneWidthTop;
+      const bottomWidth = state.laneWidthBottom;
+      const cx = state.laneX;
+
+      // body asphalt
+      ctx.fillStyle = '#2a3147';
+      ctx.beginPath();
+      ctx.moveTo(cx - topWidth/2, topY);
+      ctx.lineTo(cx + topWidth/2, topY);
+      ctx.lineTo(cx + bottomWidth/2, bottomY);
+      ctx.lineTo(cx - bottomWidth/2, bottomY);
+      ctx.closePath();
+      ctx.fill();
+
+      // edges
+      ctx.strokeStyle = '#9bb1ff';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(cx - topWidth/2, topY);
+      ctx.lineTo(cx - bottomWidth/2, bottomY);
+      ctx.moveTo(cx + topWidth/2, topY);
+      ctx.lineTo(cx + bottomWidth/2, bottomY);
+      ctx.stroke();
+
+      // dashed center line (animated)
+      const dashGap = 42, dashLen = 22; // 减慢地面滚动感，降低速度错觉
+      const total = Math.hypot(bottomWidth-topWidth, bottomY-topY);
+      const steps = Math.floor(total/(dashGap+dashLen));
+      const anim = (state.t*0.4)%(dashGap+dashLen);
+      for(let i=0;i<steps;i++){
+        const t1 = (i*(dashGap+dashLen)+anim)/total;
+        const t2 = ((i*(dashGap+dashLen)+anim)+dashLen)/total;
+        const p1 = lerpPoint(cx, topWidth, topY, bottomWidth, bottomY, t1);
+        const p2 = lerpPoint(cx, topWidth, topY, bottomWidth, bottomY, t2);
+        ctx.strokeStyle = '#e9f2ff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+      }
+    }
+
+    function lerpPoint(cx, topW, topY, botW, botY, t){
+      const y = lerp(topY, botY, t);
+      const w = lerp(topW, botW, t);
+      return {x: cx, y};
+    }
+
+    function roundRect(ctx, x,y,w,h,r){
+      ctx.beginPath();
+      ctx.moveTo(x+r, y);
+      ctx.arcTo(x+w, y, x+w, y+h, r);
+      ctx.arcTo(x+w, y+h, x, y+h, r);
+      ctx.arcTo(x, y+h, x, y, r);
+      ctx.arcTo(x, y, x+w, y, r);
+      ctx.closePath();
+    }
+
+    // ------- UPDATE -------
+    function update(){
+      const W = canvas.width / DPR, H = canvas.height / DPR;
+      if(!state.running) return;
+      state.t++;
+
+      // Inputs
+      state.inputs.left  = key['ArrowLeft'] || key['KeyA'] || state.inputs.left;
+      state.inputs.right = key['ArrowRight']|| key['KeyD'] || state.inputs.right;
+      state.inputs.brake = key['Space']     || key['ShiftLeft'] || state.inputs.brake;
+      state.inputs.nitro = key['ArrowUp']   || key['KeyW'] || state.inputs.nitro;
+
+      // Speed physics
+      if(state.inputs.brake) state.speed = Math.max(0, state.speed - state.brakeDecel);
+      else state.speed = Math.min(state.maxSpeed, state.speed + state.accel);
+      state.speed = Math.max(0, state.speed - state.drag);
+
+      if(state.inputs.nitro && state.nitro>0){
+        state.speed = Math.min(state.maxSpeed*1.25, state.speed + 0.6);
+        state.nitro -= 0.5;
+      }else{
+        state.nitro = Math.min(100, state.nitro + 0.08); // slow recharge
+      }
+
+      // Lateral movement mapped by perspective width at car y
+      const k = clamp((state.car.y - 200) / (H-200), 0, 1);
+      const curHalf = lerp(state.laneWidthTop, state.laneWidthBottom, k)/2 - 28;
+      const steer = (state.inputs.left?-1:0) + (state.inputs.right?1:0);
+      state.car.vx += steer * 0.6; // 降低横向灵敏度
+      state.car.vx *= 0.9;
+      state.car.x = clamp(state.car.x + state.car.vx, state.laneX - curHalf, state.laneX + curHalf);
+
+      // Progress along track segments -> change lane center to simulate curves
+      const cur = segments[segIndex];
+      if(cur){
+        const curveForce = (cur.type===SEG.LEFT?-1:cur.type===SEG.RIGHT?1:0)*0.7;
+        state.laneX += curveForce; // camera follows road curvature
+        state.laneX = clamp(state.laneX, W*0.28, W*0.72);
+        segOffset += state.speed;
+        if(segOffset>=cur.len){ segOffset=0; segIndex=Math.min(segments.length-1, segIndex+1); }
+      }
+
+      // Move world towards player (obstacles / pickups move down by speed)
+      const worldSpeed = state.speed;
+      for(const o of state.obstacles){ o.y += worldSpeed * (0.75*o.speed); }
+      for(const p of state.pickups){ p.y += worldSpeed; }
+
+      // Despawn and spawn
+      state.obstacles = state.obstacles.filter(o=>o.y < H+200);
+      state.pickups   = state.pickups.filter(p=>p.y < H+120);
+      if(state.t%45===0 && state.obstacles.length<6) spawnTraffic();
+      if(state.t%70===0 && state.pickups.length<5) spawnPickups();
+
+      // Collisions
+      if(state.hitTimer>0) state.hitTimer--;
+      for(const o of state.obstacles){
+        if(state.hitTimer<=0 && AABBhit(state.car, o, k)){
+          // 碰撞：减速+轻微横向反弹，并开启短暂无敌，避免连续判定卡住
+          state.speed = Math.max(state.speed*0.55, 3);
+          const carCenter = toScreenX(state.car.x, k);
+          const ok = clamp((o.y - 200) / ((canvas.height/DPR)-200), 0, 1);
+          const objCenter = toScreenX(o.x, ok);
+          const dir = (carCenter - objCenter) >= 0 ? 1 : -1;
+          state.car.vx += dir * 3.2; // 侧向弹开
+          state.hitTimer = 28; // ~0.45s 无敌
+        }
+      }
+      for(let i=state.pickups.length-1;i>=0;i--){
+        const p = state.pickups[i];
+        const dx = toScreenX(state.car.x,k) - toScreenX(p.x, clamp((p.y-200)/(H-200),0,1));
+        const dy = (state.car.y) - (p.y);
+        const rr = (p.r+22);
+        if(dx*dx + dy*dy < rr*rr){
+          if(p.type==='coin') state.coins++;
+          else state.nitro = Math.min(100, state.nitro + 22);
+          state.pickups.splice(i,1);
+        }
+      }
+
+      state.distance += state.speed;
+      // win banner when near end
+      if(segIndex===segments.length-1 && segOffset>segments[segments.length-1].len*0.85){
+        document.getElementById('stage').textContent = 'FINAL SPRINT — 冲刺！';
+      }
+    }
+
+    function AABBhit(car, obj, k){
+      // approximate boxes at screen scale
+      const sCar = 0.6 + k*0.7;
+      const carW = car.w*sCar, carH = car.h*sCar;
+      const carX = toScreenX(car.x, k) - carW/2; const carY = car.y - carH/2;
+      const ok = clamp((obj.y - 200) / ((canvas.height/DPR)-200), 0, 1);
+      const sObj = 0.52 + ok*0.6;
+      const objW = obj.w*sObj, objH = obj.h*sObj;
+      const objX = toScreenX(obj.x, ok) - objW/2; const objY = obj.y - objH/2;
+      return !(carX>objX+objW || carX+carW<objX || carY>objY+objH || carY+carH<objY);
+    }
+
+    // ------- MAIN LOOP -------
+    function loop(){
+      requestAnimationFrame(loop);
+      update();
+      draw();
+    }
+    loop();
+
+  })();
+  </script>
+</body>
+</html>
